@@ -11,8 +11,20 @@ la clave.
 ## Descarga
 
 `ClaudeUsage.exe` está en [Releases](../../releases/latest). No hace falta
-instalar Python: se ejecuta, se pega la SessionKey de claude.ai y queda en la
-bandeja.
+instalar Python: se ejecuta y queda en la bandeja.
+
+## De dónde saca el dato
+
+Desde la 1.4.0, si en el equipo hay una sesión de **Claude Code** (se inicia
+escribiendo `claude` en una terminal), el widget lee el uso con ella: es el
+mismo dato que muestra `/usage` y no hace falta SessionKey. Solo lee el fichero
+`%USERPROFILE%\.claude\.credentials.json` (o el de `CLAUDE_CONFIG_DIR`); nunca
+renueva ni reescribe el token. Si caduca porque Claude Code lleva horas sin
+usarse, basta con abrirlo un momento.
+
+Si no hay sesión de Claude Code, o falla, usa la SessionKey de claude.ai como
+antes. Hay cuentas a las que claude.ai responde 403 con una clave válida; con
+ellas, la sesión de Claude Code es la única vía.
 
 ## Actualizaciones
 

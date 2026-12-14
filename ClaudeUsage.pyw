@@ -61,7 +61,7 @@ from pathlib import Path
 # archivo que ya no es el suyo («Error -3 while decompressing data»). traceback
 # lo usa tkinter si una acción falla, y también lo importaría tarde.
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 APP_NAME = "ClaudeUsage"
 TITULO = "Claude Usage"
 
@@ -183,6 +183,15 @@ EN = {
     "Bloqueado por Cloudflare": "Blocked by Cloudflare",
     "Respuesta no válida": "Invalid response",
     "Sin organizaciones": "No organizations",
+    "Sin sesión de Claude Code": "No Claude Code session",
+    "Sesión de Claude Code caducada": "Claude Code session expired",
+    "En uso · no hace falta SessionKey": "In use · no SessionKey needed",
+    "Caducada · abre Claude Code un momento para renovarla": "Expired · open Claude Code briefly to renew it",
+    "Encontrada": "Found",
+    "No hay sesión · inicia sesión con «claude» en una terminal": "No session · sign in with “claude” in a terminal",
+    "Guardada · de reserva": "Saved · as backup",
+    "Lo más fácil: inicia sesión en Claude Code (escribe «claude» en una terminal) y el widget leerá tu uso solo. Si no, pega la SessionKey de tu sesión en claude.ai.":
+        "Easiest: sign in to Claude Code (type “claude” in a terminal) and the widget reads your usage by itself. Otherwise, paste the SessionKey from your claude.ai session.",
     "La respuesta no contiene límites": "The response contains no limits",
     "Ninguna organización devuelve datos de uso": "No organization returns usage data",
     # Menú del icono y textos del icono
@@ -888,6 +897,130 @@ class ClaudeAPI:
         self.org_id, limites = elegido
         registrar("organización de uso seleccionada")
         return limites
+
+
+def ruta_credenciales_claude_code() -> Path:
+    """Fichero donde Claude Code guarda su inicio de sesión (el de `claude` en terminal)."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    return Path(base) / ".credentials.json"
+
+
+class ClaudeCodeAPI:
+    """Lee el uso con el inicio de sesión de Claude Code, sin SessionKey.
+
+    Es el mismo dato que enseña `/usage` en Claude Code. Solo LEE el fichero de
+    credenciales: nunca renueva ni reescribe el token, para no estropear la
+    sesión de Claude Code. Si el token caduca, Claude Code lo renueva la
+    próxima vez que se use, y el widget lo vuelve a leer en la siguiente vuelta.
+    """
+
+    URL = "https://api.anthropic.com/api/oauth/usage"
+    MINIMO_ENTRE_LECTURAS = 60      # segundos; el endpoint limita si se le insiste
+
+    def __init__(self, ruta: Path | None = None):
+        self.ruta = ruta or ruta_credenciales_claude_code()
+        self._ultima = 0.0
+        self._cache = None
+
+    def _token(self) -> tuple[str, float]:
+        try:
+            datos = json.loads(self.ruta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "", 0.0
+        o = datos.get("claudeAiOauth") if isinstance(datos, dict) else None
+        if not isinstance(o, dict) or not o.get("accessToken"):
+            return "", 0.0
+        try:
+            caduca = float(o.get("expiresAt") or 0) / 1000
+        except (TypeError, ValueError):
+            caduca = 0.0
+        return str(o["accessToken"]), caduca
+
+    def disponible(self) -> bool:
+        """Hay sesión de Claude Code y su token no ha caducado."""
+        token, caduca = self._token()
+        return bool(token) and (not caduca or caduca > time.time() + 30)
+
+    def hay_sesion(self) -> bool:
+        return bool(self._token()[0])
+
+    def leer(self) -> list:
+        if self._cache is not None and time.monotonic() - self._ultima < self.MINIMO_ENTRE_LECTURAS:
+            return self._cache
+        token, caduca = self._token()
+        if not token:
+            raise ErrorConexion("Sin sesión de Claude Code")
+        if caduca and caduca <= time.time() + 30:
+            raise ErrorConexion("Sesión de Claude Code caducada")
+        peticion = urllib.request.Request(self.URL, headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "Accept": "application/json",
+            "User-Agent": f"ClaudeUsage/{VERSION}",
+        })
+        try:
+            with urllib.request.urlopen(peticion, timeout=15) as r:
+                cuerpo = r.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise ErrorConexion("Sesión de Claude Code caducada") from None
+            raise ErrorConexion(f"HTTP {exc.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ErrorConexion(type(exc).__name__) from None
+        try:
+            limites = ClaudeAPI.leer_limites(json.loads(cuerpo.decode("utf-8")))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ErrorConexion("Respuesta no válida") from None
+        if not limites:
+            raise ErrorConexion("La respuesta no contiene límites")
+        self._cache, self._ultima = limites, time.monotonic()
+        return limites
+
+
+class Fuentes:
+    """Dónde se lee el uso: primero la sesión de Claude Code y, si no hay o falla,
+    la SessionKey de claude.ai. `origen` dice cuál dio el último dato."""
+
+    def __init__(self, web: ClaudeAPI | None = None, code: ClaudeCodeAPI | None = None):
+        self.web = web
+        self.code = code if code is not None else ClaudeCodeAPI()
+        self.origen = ""
+
+    def __bool__(self) -> bool:
+        return self.web is not None or self.code.hay_sesion()
+
+    @property
+    def org_id(self) -> str:
+        return self.web.org_id if self.web else ""
+
+    @property
+    def clave(self) -> str:
+        return self.web.clave if self.web else ""
+
+    def leer(self) -> list:
+        fallo = None
+        if self.code.disponible():
+            try:
+                limites = self.code.leer()
+                if self.origen != "code":
+                    registrar("leyendo con la sesión de Claude Code")
+                self.origen = "code"
+                return limites
+            except ErrorConexion as exc:
+                fallo = exc
+                registrar(f"Claude Code no da el uso: {exc}")
+        if self.web is not None:
+            limites = self.web.leer()
+            if self.origen != "web":
+                registrar("leyendo con la SessionKey")
+            self.origen = "web"
+            return limites
+        self.origen = ""
+        if fallo is not None:
+            raise fallo
+        if self.code.hay_sesion():
+            raise ErrorConexion("Sesión de Claude Code caducada")
+        raise ErrorConexion("Sin sesión de Claude Code")
 
 
 def ordenar_limites(limites: list) -> list:
@@ -2440,7 +2573,7 @@ class App:
         self._despertar = threading.Event()
         self._vivo = True
         clave = self.cfg.clave
-        self.api = ClaudeAPI(clave, self.cfg.org_id) if clave else None
+        self.api = Fuentes(ClaudeAPI(clave, self.cfg.org_id) if clave else None)
 
         self.bandeja = None
         if ES_WINDOWS:
@@ -2726,7 +2859,7 @@ class App:
         self.cfg.clave_cifrada = cifrada
         self.cfg.org_id = api.org_id
         self.cfg.guardar()
-        self.api = api
+        self.api = Fuentes(api, self.api.code if self.api else None)
         self.clave_borrador.set("")
         self.error_clave = ""
         self.ver_clave = False
@@ -3282,7 +3415,7 @@ class App:
         caja = tk.Frame(padre, bg=C["fondo"])
         caja.pack(fill="x", padx=e.px(16), pady=(e.px(18), e.px(16)))
         self.L(caja, T("Conecta tu cuenta de Claude"), 17, C["texto"], "bold").pack(anchor="w")
-        self.L(caja, T("El widget lee tu uso con la SessionKey de tu sesión en claude.ai."), 12.5, C["suave"],
+        self.L(caja, T("Lo más fácil: inicia sesión en Claude Code (escribe «claude» en una terminal) y el widget leerá tu uso solo. Si no, pega la SessionKey de tu sesión en claude.ai."), 12.5, C["suave"],
                wraplength=e.px(310)).pack(anchor="w", pady=(e.px(4), e.px(12)))
         self._lista_pasos(caja, 12)
         self._campo_clave(caja, T("Conectar"))
@@ -3782,8 +3915,23 @@ class App:
         rojo = self.tonos()["red"]
 
         self._grupo(cuerpo, T("Conexión"))
+        code = self.api.code if self.api else ClaudeCodeAPI()
+        if self.api and self.api.origen == "code":
+            nota_code, color_code = T("En uso · no hace falta SessionKey"), C["acento_medio"]
+        elif code.hay_sesion() and not code.disponible():
+            nota_code, color_code = T("Caducada · abre Claude Code un momento para renovarla"), None
+        elif code.hay_sesion():
+            nota_code, color_code = T("Encontrada"), C["acento_medio"]
+        else:
+            nota_code, color_code = T("No hay sesión · inicia sesión con «claude» en una terminal"), None
+        self._fila(cuerpo, "encendido", "Claude Code", nota_code, color_code)
         caducada = self.tipo_error == "clave"
-        nota = T("Sin configurar") if not self.api else (T("Caducada") if caducada else T("Válida · cifrada con DPAPI"))
+        if not self.api or not self.api.web:
+            nota = T("Sin configurar")
+        else:
+            nota = T("Caducada") if caducada else T("Válida · cifrada con DPAPI")
+        if self.api and self.api.origen == "code" and self.api.web:
+            nota = T("Guardada · de reserva")
         f = self._fila(cuerpo, "clave", "SessionKey", nota, rojo if caducada else C["acento_medio"], rojo if caducada else None)
         self.boton_pequeno(f, T("Cerrar") if self.ver_clave else T("Renovar"), self._alternar_clave).pack(side="right")
         if self.ver_clave:
