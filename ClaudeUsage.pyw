@@ -61,7 +61,7 @@ from pathlib import Path
 # archivo que ya no es el suyo («Error -3 while decompressing data»). traceback
 # lo usa tkinter si una acción falla, y también lo importaría tarde.
 
-VERSION = "1.3.2"
+VERSION = "1.4.2"
 APP_NAME = "ClaudeUsage"
 TITULO = "Claude Usage"
 
@@ -807,7 +807,11 @@ class ClaudeAPI:
     def organizaciones(self) -> list:
         datos = self._get("/organizations")
         if isinstance(datos, list):
-            salida = [o["uuid"] for o in datos if isinstance(o, dict) and "uuid" in o]
+            orgs = [o for o in datos if isinstance(o, dict) and "uuid" in o]
+            # Solo las de chat tienen límites que leer; las de API de consola, no.
+            # Si ninguna lo declara, se prueban todas.
+            chat = [o for o in orgs if "chat" in (o.get("capabilities") or [])]
+            salida = [o["uuid"] for o in chat or orgs]
         elif isinstance(datos, dict) and "uuid" in datos:
             salida = [datos["uuid"]]
         else:
@@ -847,13 +851,16 @@ class ClaudeAPI:
         if not uuids:
             raise ErrorConexion("Sin organizaciones")
         salida = []
+        rechazo = None
         for uuid in uuids:
             try:
                 salida.append((uuid, self.leer_limites(self._get(f"/organizations/{uuid}/usage"))))
-            except ErrorClave:
-                raise
+            except ErrorClave as exc:
+                rechazo = exc       # puede ser solo esta organización
             except ErrorConexion:
                 continue
+        if rechazo is not None and not any(l for _, l in salida):
+            raise rechazo
         return salida
 
     def leer(self) -> list:
@@ -863,7 +870,16 @@ class ClaudeAPI:
         reiniciada o la organización equivocada: se revalida cada 30 minutos.
         """
         if self.org_id:
-            limites = self.leer_limites(self._get(f"/organizations/{self.org_id}/usage"))
+            try:
+                limites = self.leer_limites(self._get(f"/organizations/{self.org_id}/usage"))
+            except (ErrorClave, ErrorConexion) as exc:
+                # La organización guardada ya no existe o no deja leer: se busca
+                # otra. Si la que falla es la clave, organizaciones() lo dirá.
+                if isinstance(exc, ErrorConexion) and str(exc) not in ("HTTP 403", "HTTP 404"):
+                    raise
+                registrar("la organización guardada no responde: se busca otra")
+                self.org_id, self._orgs = "", []
+                return self.leer()
             if any(l["pct"] > 0 for l in limites):
                 return limites
             if limites and time.monotonic() - self._ultimo_escaneo < self.REESCANEO_CERO:
@@ -2907,15 +2923,12 @@ class App:
             return
         self.redibujar()
 
-    def _colocar(self, ventana, ancla_x=None) -> None:
+    def _colocar(self, ventana) -> None:
         ventana.update_idletasks()
         w, h = ventana.winfo_reqwidth(), ventana.winfo_reqheight()
         area = area_trabajo() or (0, 0, ventana.winfo_screenwidth(), ventana.winfo_screenheight())
         m = self.e.px(10)
-        if ancla_x is None:
-            x = area[2] - w - m
-        else:
-            x = min(max(area[0] + m, ancla_x - w // 2), area[2] - w - m)
+        x = max(area[0] + m, area[2] - w - m)
         y = max(area[1] + m, area[3] - h - m)
         ventana.geometry(f"{w}x{h}+{x}+{y}")
 
@@ -4086,8 +4099,7 @@ class App:
         cv.create_oval(0, 0, s, s, fill=punto, outline=punto)
         cv.pack(side="left", padx=(0, e.px(7)))
         self.L(dentro, texto, 11, C["texto_2"]).pack(side="left")
-        centro = self.bandeja.centro_icono() if self.bandeja else None
-        self._colocar(self.tarjeta, ancla_x=x if centro is None else centro)
+        self._colocar(self.tarjeta)       # siempre en la esquina inferior derecha
         self.tarjeta.deiconify()
         self.tarjeta.lift()
         redondear_esquinas(self.tarjeta)
